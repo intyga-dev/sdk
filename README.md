@@ -134,7 +134,7 @@ with no network at all, and the client-side `useOfflineApproval` / `createOfflin
 assemble the result into an `OFFLINE_APPROVED` receipt — a status deliberately distinct from
 `APPROVED`, so adding the fallback cannot silently widen an existing `if (status !== "APPROVED")`
 guard. Call `intyga.reconcileOfflineApprovals()` on reconnect: until an offline approval is
-reported it exists only on your disk. See [`docs/DIV.md`](../../docs/DIV.md) §5a.
+reported it exists only on your disk. See the [DIV specification](https://www.intyga.com/specs/div) §5a.
 New offline challenges and delegations are v2 and bind the tenant from the verified trust bundle.
 When building an `offline-intent` anchor directly, pass the action's explicit eligible DID list;
 `approverAnchor` throws if that restriction is omitted. Ordinary anchors may remain unrestricted.
@@ -399,7 +399,7 @@ TypeScript implements the broadest surface; Python, Go, Rust and Java implement 
 For **WebAuthn** receipts, verification requires you to pin the expected origin and RP ID (a passkey assertion harvested at any relying party would otherwise verify) — pass them via the verifier's options (`VerifyReceiptOptions` in TS, `VerifyOptions` in Go/Rust/Java, `expected_origin`/`expected_rp_id` in Python). ES256 receipts need no such context.
 
 ## Start here
-- **Quickstart** (gate a prod DB deletion in an afternoon): [`docs/quickstart.md`](../../docs/quickstart.md)
+- **Quickstart**: [Request and verify your first approval](https://www.intyga.com/docs#quickstart)
 - **Runnable examples**: [`examples/gate-prod-delete`](https://github.com/intyga-dev/examples/tree/main/gate-prod-delete), [`require-approval` GitHub Action](https://github.com/intyga-dev/require-approval)
 - **Independent verification library**: [`@intyga/verify`](https://github.com/intyga-dev/verify) (TypeScript) · also [Go](https://github.com/intyga-dev/verify-go), [Rust](https://github.com/intyga-dev/verify-rust), [Python](https://github.com/intyga-dev/sdk-python), [Java](https://github.com/intyga-dev/verify-java)
 

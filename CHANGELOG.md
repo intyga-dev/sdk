@@ -3,6 +3,12 @@
 All notable changes to `@intyga/sdk` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.3.1]
+
+- Raise the published `@intyga/verify` dependency floor to `^2.4.0` for the verifier audit fixes.
+  The standalone build derives this range from the verifier manifest; changing that published
+  manifest requires a new SDK version even when the SDK API is unchanged.
+
 ## [2.3.0]
 
 - DIV 1.3.0 enrolled approver devices (ADR 027). Trust Bundle version 2 (§5a.4): `v` is 2 exactly
