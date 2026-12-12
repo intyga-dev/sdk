@@ -38,6 +38,10 @@ import {
   type ApprovalWitness,
   canonicalOfflineIntentPayload,
   DIV_OFFLINE_INTENT_TYPE,
+  DUAL_SIG_ALG,
+  dualSignatureMessage,
+  encodeDualPublicKey,
+  mlDsaSupported,
   MAX_OFFLINE_WINDOW_MINUTES,
   type RequesterIdentity,
   type RequirementFloor,
@@ -168,6 +172,13 @@ export function createOfflineChallenge(input: {
     return {
       ok: false,
       reason: `"${input.actionType}" requires an enrolled approver device, which cannot sign offline — this action cannot be approved out of band (DIV §5a.3)`,
+    }
+  // ADR 032: requirePostQuantum is defined for ordinary intents only, so no offline payload can carry
+  // it — and dropping it would sign a weaker policy than the rule's.
+  if (resolved.requirement.requirePostQuantum === true)
+    return {
+      ok: false,
+      reason: `"${input.actionType}" requires a post-quantum witness, which an offline approval cannot require — this action cannot be approved out of band (DIV §5a.3)`,
     }
 
   if (input.windowMinutes !== undefined && !Number.isSafeInteger(input.windowMinutes))
@@ -447,10 +458,18 @@ export function decodeSignatureEnvelope(envelope: string): {
  * The key is the approver's offline signing key: a P-256 private key as a PEM string, DER PKCS#8
  * bytes, or a KeyObject. The signature is ES256 over the canonical payload's UTF-8 bytes, in IEEE
  * P1363 (r||s) form, as every verifier expects.
+ *
+ * A DUAL offline key (ADR 032) — a PEM holding exactly two PKCS#8 `PRIVATE KEY` blocks, P-256 first
+ * and ML-DSA-65 second (what `intyga keygen --offline --pq` writes), or a `DualPrivateKey` — signs
+ * an `ES256+ML-DSA-65` dual witness instead, and never plain ES256 with its P-256 half.
  */
 export function signChallengeEnvelope(
   envelope: string,
-  opts: { privateKey: crypto.KeyObject | Buffer | string; signerDid: string; asOf?: Date },
+  opts: {
+    privateKey: crypto.KeyObject | Buffer | string | DualPrivateKey
+    signerDid: string
+    asOf?: Date
+  },
 ): { ok: boolean; reason?: string; envelope?: string; challenge?: DecodedChallenge } {
   const decoded = decodeChallengeEnvelope(envelope)
   if (!decoded.ok || !decoded.challenge) return { ok: false, reason: decoded.reason }
@@ -467,14 +486,30 @@ export function signChallengeEnvelope(
     return { ok: false, reason: "this challenge has already expired — ask for a fresh one" }
   if (!opts.signerDid?.startsWith("did:")) return { ok: false, reason: "signerDid must be a DID" }
 
+  const dualKey = readDualPrivateKey(opts.privateKey)
+  if (dualKey !== null) {
+    if (typeof dualKey === "string") return { ok: false, reason: dualKey }
+    return {
+      ok: true,
+      challenge,
+      envelope: encodeSignatureEnvelope({
+        signerDid: opts.signerDid,
+        signerPublicKey: dualKey.publicKey,
+        signature: signDualMessage(challenge.canonicalPayload, dualKey),
+        sigAlg: DUAL_SIG_ALG,
+      }),
+    }
+  }
+
   let privateKey: crypto.KeyObject
   try {
+    const key = opts.privateKey as crypto.KeyObject | Buffer | string
     privateKey =
-      opts.privateKey instanceof crypto.KeyObject
-        ? opts.privateKey
-        : typeof opts.privateKey === "string" || opts.privateKey.includes("-----BEGIN")
-          ? crypto.createPrivateKey(opts.privateKey.toString())
-          : crypto.createPrivateKey({ key: opts.privateKey, format: "der", type: "pkcs8" })
+      key instanceof crypto.KeyObject
+        ? key
+        : typeof key === "string" || key.includes("-----BEGIN")
+          ? crypto.createPrivateKey(key.toString())
+          : crypto.createPrivateKey({ key, format: "der", type: "pkcs8" })
   } catch (err) {
     return { ok: false, reason: `could not read the private key: ${(err as Error).message}` }
   }
@@ -502,6 +537,171 @@ export function signChallengeEnvelope(
       signature,
       sigAlg: "ES256",
     }),
+  }
+}
+
+/** A dual offline signing key (ADR 032): a P-256 key and an ML-DSA-65 key generated for the pair. */
+export interface DualPrivateKey {
+  p256: crypto.KeyObject
+  mlDsa: crypto.KeyObject
+}
+
+/** Refusal texts for dual offline keys. Identical in every SDK. */
+export const DUAL_KEY_PEM_REASON =
+  "a dual offline key file must hold exactly two PRIVATE KEY (PKCS#8) blocks: the P-256 key, then the ML-DSA-65 key"
+export const DUAL_KEY_UNSUPPORTED_REASON =
+  "this is a dual ES256+ML-DSA-65 key, but this runtime has no ML-DSA-65 support — refusing rather than signing with one half"
+
+const PEM_BLOCK = /-----BEGIN ([A-Z0-9 ]+)-----([\s\S]*?)-----END \1-----/g
+
+interface LoadedDualKey extends DualPrivateKey {
+  publicKey: string
+}
+
+/**
+ * Recognise a dual private key: a `DualPrivateKey`, or PEM text with more than one block. Returns
+ * null for a single-key input (the ES256 path), the loaded key, or a refusal reason.
+ */
+function readDualPrivateKey(input: unknown): LoadedDualKey | string | null {
+  let pair: DualPrivateKey
+  if (
+    input &&
+    typeof input === "object" &&
+    !(input instanceof crypto.KeyObject) &&
+    !Buffer.isBuffer(input) &&
+    "p256" in input &&
+    "mlDsa" in input
+  ) {
+    pair = input as DualPrivateKey
+    if (!(pair.p256 instanceof crypto.KeyObject) || !(pair.mlDsa instanceof crypto.KeyObject))
+      return DUAL_KEY_PEM_REASON
+  } else {
+    const text = typeof input === "string" ? input : Buffer.isBuffer(input) ? input.toString("utf8") : null
+    if (text === null || !text.includes("-----BEGIN")) return null
+    // Only key blocks count: `openssl ecparam -genkey` writes an `EC PARAMETERS` block before the one
+    // `EC PRIVATE KEY`, and that ordinary single-key file must keep taking the ES256 path.
+    const blocks = [...text.matchAll(PEM_BLOCK)].filter((b) => (b[1] ?? "").endsWith("PRIVATE KEY"))
+    if (blocks.length <= 1) return null
+    if (blocks.length !== 2 || blocks.some((b) => b[1] !== "PRIVATE KEY")) return DUAL_KEY_PEM_REASON
+    if (!mlDsaSupported()) return DUAL_KEY_UNSUPPORTED_REASON
+    try {
+      pair = {
+        p256: crypto.createPrivateKey((blocks[0] as RegExpMatchArray)[0]),
+        mlDsa: crypto.createPrivateKey((blocks[1] as RegExpMatchArray)[0]),
+      }
+    } catch {
+      return DUAL_KEY_PEM_REASON
+    }
+  }
+  if (!mlDsaSupported()) return DUAL_KEY_UNSUPPORTED_REASON
+  if (
+    pair.p256.type !== "private" ||
+    pair.p256.asymmetricKeyDetails?.namedCurve !== "prime256v1" ||
+    pair.mlDsa.type !== "private" ||
+    pair.mlDsa.asymmetricKeyType !== "ml-dsa-65"
+  )
+    return DUAL_KEY_PEM_REASON
+  // Derived via PEM, as below: @types/node does not declare createPublicKey(privateKeyObject).
+  const pub = (k: crypto.KeyObject) =>
+    crypto.createPublicKey(k.export({ format: "pem", type: "pkcs8" }) as string)
+  return { ...pair, publicKey: encodeDualPublicKey(pub(pair.p256), pub(pair.mlDsa)) }
+}
+
+/** The DIV §4.4.2a dual signature over `payload`: ES256 (P1363) ‖ ML-DSA-65 (pure, empty context). */
+function signDualMessage(payload: string, key: DualPrivateKey): string {
+  const message = dualSignatureMessage(payload)
+  return Buffer.concat([
+    crypto.sign("sha256", message, { key: key.p256, dsaEncoding: "ieee-p1363" }),
+    crypto.sign(null, message, key.mlDsa),
+  ]).toString("base64")
+}
+
+/** The proof-of-possession message an offline signing key signs at registration. */
+export function offlineSigningKeyProofMessage(did: string): string {
+  return `intyga-offline-signing-key:v1:${did}`
+}
+
+/**
+ * Generate a dual offline signing key (ADR 032) for `intyga keygen --offline --pq`. The private PEM
+ * holds two PKCS#8 blocks, P-256 first; the ML-DSA-65 block is the SEED-ONLY form (RFC 9881
+ * `seed [0]`), which every port's reader accepts. The public key is the 2065-byte dual encoding.
+ */
+export function generateDualOfflineKey(): { privatePem: string; publicKey: string } {
+  if (!mlDsaSupported()) throw new Error(DUAL_KEY_UNSUPPORTED_REASON)
+  const ec = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+  const ml = crypto.generateKeyPairSync("ml-dsa-65")
+  const ecPem = ec.privateKey.export({ format: "pem", type: "pkcs8" }) as string
+  const mlPem = mlDsaSeedOnlyPem(ml.privateKey)
+  return { privatePem: `${ecPem}${mlPem}`, publicKey: encodeDualPublicKey(ec.publicKey, ml.publicKey) }
+}
+
+/**
+ * Re-encode an ML-DSA-65 private key as a seed-only PKCS#8 PEM. Node exports the "both" form
+ * (seed ‖ expanded key); the 32-byte seed alone determines the key (FIPS 204 KeyGen_internal), and
+ * the round trip is checked before the PEM is returned.
+ */
+export function mlDsaSeedOnlyPem(privateKey: crypto.KeyObject): string {
+  const der = privateKey.export({ format: "der", type: "pkcs8" })
+  // PrivateKeyInfo { version, AlgorithmIdentifier(ML-DSA-65), OCTET STRING { ML-DSA-PrivateKey } }
+  const algorithm = Buffer.from("300b0609608648016503040312", "hex")
+  const at = der.indexOf(algorithm)
+  if (at < 0) throw new Error("not an ML-DSA-65 PKCS#8 key")
+  const inner = der.subarray(at + algorithm.length)
+  // OCTET STRING header (04, long-form length), then the CHOICE.
+  if (inner[0] !== 0x04) throw new Error("unexpected ML-DSA-65 PKCS#8 layout")
+  const lenBytes = (inner[1] as number) & 0x80 ? (inner[1] as number) & 0x7f : 0
+  const choice = inner.subarray(2 + lenBytes)
+  let seed: Buffer
+  if (choice[0] === 0x80 && choice[1] === 0x20) seed = choice.subarray(2, 34)
+  else if (choice[0] === 0x30) {
+    // both: SEQUENCE { OCTET STRING seed, OCTET STRING expandedKey }
+    const seqLenBytes = (choice[1] as number) & 0x80 ? (choice[1] as number) & 0x7f : 0
+    const first = choice.subarray(2 + seqLenBytes)
+    if (first[0] !== 0x04 || first[1] !== 0x20) throw new Error("unexpected ML-DSA-65 PKCS#8 layout")
+    seed = first.subarray(2, 34)
+  } else throw new Error("ML-DSA-65 key carries no seed")
+  const seedOnly = Buffer.concat([
+    Buffer.from("3034020100", "hex"),
+    algorithm,
+    Buffer.from("04228020", "hex"),
+    seed,
+  ])
+  const reread = crypto.createPrivateKey({ key: seedOnly, format: "der", type: "pkcs8" })
+  const spkiOf = (k: crypto.KeyObject) =>
+    crypto
+      .createPublicKey(k.export({ format: "pem", type: "pkcs8" }) as string)
+      .export({ format: "der", type: "spki" })
+  if (!spkiOf(reread).equals(spkiOf(privateKey))) throw new Error("ML-DSA-65 seed round trip failed")
+  const body = seedOnly.toString("base64").replace(/(.{64})/g, "$1\n")
+  return `-----BEGIN PRIVATE KEY-----\n${body}${body.endsWith("\n") ? "" : "\n"}-----END PRIVATE KEY-----\n`
+}
+
+/**
+ * The registration proof of possession for an offline signing key (DIV §5a, ADR 032): for a dual key
+ * the base64 dual signature over the §4.4.2a-tagged proof message, for a P-256 key a base64 DER ES256
+ * signature (what `openssl dgst -sha256 -sign` prints).
+ */
+export function offlineSigningKeyProof(
+  privateKey: string | DualPrivateKey,
+  did: string,
+): { publicKey: string; proof: string; algorithm: "ES256" | typeof DUAL_SIG_ALG } {
+  const message = offlineSigningKeyProofMessage(did)
+  const dual = readDualPrivateKey(privateKey)
+  if (typeof dual === "string") throw new Error(dual)
+  if (dual)
+    return { publicKey: dual.publicKey, proof: signDualMessage(message, dual), algorithm: DUAL_SIG_ALG }
+  const key = crypto.createPrivateKey(privateKey as string)
+  if (key.asymmetricKeyDetails?.namedCurve !== "prime256v1")
+    throw new Error("the signing key must be a P-256 (prime256v1) private key")
+  return {
+    publicKey: crypto
+      .createPublicKey(key.export({ format: "pem", type: "pkcs8" }) as string)
+      .export({ format: "der", type: "spki" })
+      .toString("base64"),
+    proof: crypto
+      .sign("sha256", Buffer.from(message, "utf8"), { key, dsaEncoding: "der" })
+      .toString("base64"),
+    algorithm: "ES256",
   }
 }
 
@@ -814,6 +1014,8 @@ function findDelegation(
       // A delegation can never carry requireEnrolledDevice (DIV §4.3.2), so it can never be as
       // strict as an ordinary rule that demands an enrolled device.
       ordinary.requireEnrolledDevice === true ||
+      // Nor requirePostQuantum (ADR 032), for the same reason.
+      ordinary.requirePostQuantum === true ||
       (ordinary.requesterCannotApprove && !sealed.requesterCannotApprove) ||
       (ordinary.excludedSignerDids !== undefined &&
         (sealed.excludedSignerDids === undefined ||
@@ -850,6 +1052,7 @@ function requirementFloorOf(rule: ApprovalRequirementAttestation): RequirementFl
     requesterCannotApprove: rule.requesterCannotApprove,
     requireHardwareKey: rule.requireHardwareKey,
     ...(rule.requireEnrolledDevice === true ? { requireEnrolledDevice: true } : {}),
+    ...(rule.requirePostQuantum === true ? { requirePostQuantum: true } : {}),
     ...(rule.excludedSignerDids !== undefined ? { excludedSignerDids: rule.excludedSignerDids } : {}),
   }
 }

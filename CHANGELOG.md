@@ -3,6 +3,54 @@
 All notable changes to `@intyga/sdk` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.4.0]
+
+- **Refused redemption now names its cause.** `consume` returns `{ ok: false, reason }` where
+  `reason` is the closed code the gateway sends in the `x-intyga-refusal` response header
+  (`AUTHORIZATION_REFUSALS`: `already_used`, `action_mismatch`, `expired`, `standing_lost`,
+  `withdrawn`, …). Before this, a refusal returned `ok: undefined` and no reason: the 409 body is the
+  public error envelope and never carried one. A header value outside the list, or a header sent
+  more than once, reads as no reason. `ok` is `true` only for an explicit `ok: true` in a 2xx.
+- **`withdraw(nonce, { reason })`** — the requester takes a `PENDING` or `APPROVED` challenge back
+  before it is redeemed (`not_needed`, `execution_refused` or `superseded`). The gateway refuses any
+  later `consume` and the ledger records the withdrawal. It is the requester's statement, not the
+  approver changing their mind, and it does not reach a receipt already fetched: that still verifies
+  offline until its signed expiry. Non-throwing, like `consume`.
+- `ApprovalStatus` gains `WITHDRAWN`: terminal, never authorizing, and without a receipt.
+- Contract shared with the Python, Go, Rust and Java SDKs:
+  `packages/mcp-schemas/vectors/authorization-refusal-vectors.json`.
+- ADR 032 on the offline-approval surface (DIV 1.4.0 §5a), pinned by the post-quantum cases of
+  `offline-approval-vectors.json`:
+  - Trust bundle version 3, exactly when some policy entry carries `requirePostQuantum: true` (only
+    in v3, only as `true`, never with a hardware requirement); version 3 also admits
+    `requireEnrolledDevice`. `requirementFor` and the step-3d floor carry the flag;
+    `createOfflineChallenge` refuses such a rule ("… requires a post-quantum witness, which an
+    offline approval cannot require …") and a delegation never satisfies it. The offline-vs-ordinary
+    key split compares keys by alias identity.
+  - Optional ML-DSA-65 co-signature on the bundle export (`pqSignature`): with a pinned gateway
+    ML-DSA-65 key (AKP JWK, `gateway-pq-key.jwk.json`) the co-signature (`trust-bundle-pq.jws`) is
+    required and verified after RS256; without a pinned key behaviour is unchanged. `PQ_*` refusal
+    texts. `intyga trust-bundle export` saves both when the gateway offers them.
+  - Dual offline signing keys: a `DualPrivateKey` or a PEM with exactly two PKCS#8 `PRIVATE KEY`
+    blocks (P-256, then ML-DSA-65) signs an `ES256+ML-DSA-65` witness, never plain ES256.
+    `generateDualOfflineKey`, `mlDsaSeedOnlyPem`, `offlineSigningKeyProof(Message)`,
+    `DUAL_KEY_PEM_REASON`, `DUAL_KEY_UNSUPPORTED_REASON`; CLI `intyga keygen --offline [--pq]
+    [--did <did>]`. Only key blocks are counted, so an `openssl ecparam -genkey` file
+    (`EC PARAMETERS` + `EC PRIVATE KEY`) keeps signing ES256.
+- Policy blob v2 (ADR 032 decision 6): `policy.encryptPolicy(publicKey, plaintext, pqPublicKey)`
+  writes `v2` blobs (RSA-OAEP combined with ML-KEM-768 through HKDF-SHA256) when the org's ML-KEM-768
+  key is given and v1 otherwise; `decryptPolicy` reads both and accepts the v2 org key file
+  (`{"format":"intyga-org-key-v2",…}`) or the legacy RSA key file; `generateHybridOrgKeypair` and
+  `parseOrgKeyFile` are new. `intyga keygen --out <prefix>` now writes the hybrid set
+  (`.public.key`, `.pq-public.key`, a v2 `.private.key`) and `policy-encrypt` takes
+  `--pq-pubkey`. ML-KEM needs Node 24.7 or later: on an older runtime `keygen` and v2 are refused
+  with a stated reason, and v1 blobs keep working.
+- ML-DSA-65 needs Node 24.8 or later; without it dual keys and a pinned PQ bundle key are refused
+  with a stated reason, never accepted.
+- Requires `@intyga/verify` 2.5.0 (the published range is derived from the verifier's version at
+  pack time), which verifies `ES256+ML-DSA-65` witnesses, `requirePostQuantum` and `ML-DSA-65`
+  anchors.
+
 ## [2.3.1]
 
 - Raise the published `@intyga/verify` dependency floor to `^2.4.0` for the verifier audit fixes.

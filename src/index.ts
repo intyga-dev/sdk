@@ -41,7 +41,14 @@ export {
   type DecodedChallenge,
   decodeSignatureEnvelope,
   DEFAULT_OFFLINE_WINDOW_MINUTES,
+  DUAL_KEY_PEM_REASON,
+  DUAL_KEY_UNSUPPORTED_REASON,
+  type DualPrivateKey,
   encodeSignatureEnvelope,
+  generateDualOfflineKey,
+  mlDsaSeedOnlyPem,
+  offlineSigningKeyProof,
+  offlineSigningKeyProofMessage,
   FileRedemptionStore,
   type OfflineApprovalOptions,
   type OfflineApprovalResult,
@@ -62,6 +69,13 @@ export {
   DIV_TRUST_BUNDLE_TYPE,
   loadTrustBundle,
   MAX_TRUST_BUNDLE_AGE_DAYS,
+  PQ_KEY_MALFORMED_REASON,
+  PQ_SIGNATURE_HEADER_REASON,
+  PQ_SIGNATURE_INVALID_REASON,
+  PQ_SIGNATURE_MALFORMED_REASON,
+  PQ_SIGNATURE_MISSING_REASON,
+  PQ_SIGNATURE_PAYLOAD_REASON,
+  PQ_UNSUPPORTED_REASON,
   requirementFor,
   saveTrustBundle,
   type TrustBundle,
@@ -132,6 +146,8 @@ export type ApprovalStatus =
   | "DENIED"
   | "EXPIRED"
   | "PENDING"
+  /** The requester took the challenge back before it was redeemed (`withdraw`). Does not authorize. */
+  | "WITHDRAWN"
   /**
    * An OFFLINE APPROVAL authorized this — real human signatures, collected out of band at incident
    * time because the gateway could not be reached (docs/DIV.md §5a).
@@ -253,6 +269,47 @@ const MAX_POLL_ERRORS = 5
  * must not be answered by collecting signatures out of band. (402 no longer fires for usage —
  * approvals have no plan allowance — but any 4xx that does arrive is handled the same way.)
  */
+/**
+ * Why the gateway refused a `consume` or a `withdraw`, from the `x-intyga-refusal` response header.
+ *
+ * Mirrors `authorizationRefusal` in packages/mcp-schemas/src/index.ts (this package cannot import
+ * it): change one, grep the other. The other four SDKs carry the same list.
+ */
+export const AUTHORIZATION_REFUSALS = [
+  "unknown_nonce",
+  "not_redeemable",
+  "already_used",
+  "not_approved",
+  "withdrawn",
+  "tenant_mismatch",
+  "expired",
+  "not_signable",
+  "action_mismatch",
+  "standing_lost",
+  "discovery_stale",
+  "not_withdrawable",
+] as const
+export type AuthorizationRefusal = (typeof AUTHORIZATION_REFUSALS)[number]
+
+/** Why a requester withdraws a challenge. Mirrors `authorizationWithdrawReason` in mcp-schemas. */
+export type WithdrawReason = "not_needed" | "execution_refused" | "superseded"
+
+const REFUSAL_HEADER = "x-intyga-refusal"
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function isAuthorizationRefusal(code: string | null): code is AuthorizationRefusal {
+  return code !== null && (AUTHORIZATION_REFUSALS as readonly string[]).includes(code)
+}
+
+/** A refused redemption or withdrawal. An unknown or absent code is still a refusal, with no reason. */
+function refusalOf(res: Response): { ok: false; reason?: AuthorizationRefusal } {
+  const code = res.headers.get(REFUSAL_HEADER)
+  return isAuthorizationRefusal(code) ? { ok: false, reason: code } : { ok: false }
+}
+
 export class GatewayRefused extends Error {
   readonly status: number
   constructor(status: number, message: string) {
@@ -521,8 +578,9 @@ export class IntygaClient {
   async consume(
     nonce: string,
     what: { target: string; actionType: string; params?: Record<string, unknown> },
-  ): Promise<{ ok: boolean; reason?: string }> {
-    // Non-throwing by contract: callers branch on `ok`, so even a refusal status reaches them as a body.
+  ): Promise<{ ok: boolean; reason?: AuthorizationRefusal }> {
+    // Non-throwing by contract: callers branch on `ok`. A refusal is a 409 whose body is the public
+    // error envelope; WHY it was refused is the closed code in the `x-intyga-refusal` header.
     const { res } = await this.authed("/authorize/verify", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -533,7 +591,38 @@ export class IntygaClient {
         params: what.params ?? {},
       }),
     })
-    return (await res.json()) as { ok: boolean; reason?: string }
+    if (res.ok) {
+      const body: unknown = await res.json().catch(() => null)
+      // Only an explicit `ok: true` from a 2xx permits execution; anything else is a refusal.
+      return isRecord(body) && body.ok === true ? { ok: true } : { ok: false }
+    }
+    return refusalOf(res)
+  }
+
+  /**
+   * Take a challenge you requested back before it is redeemed: PENDING or APPROVED becomes
+   * WITHDRAWN, the gateway refuses any later `consume`, and the ledger records that you stood down
+   * and why. Use it when your own pre-execution check says no after the person signed, so the
+   * approval does not stay redeemable until its expiry.
+   *
+   * It records what the requester said; it is not the approver changing their mind. A receipt you
+   * already fetched still verifies offline until its signed expiry, so a relying party that verifies
+   * offline keeps its own used-nonce record. Idempotent. Non-throwing, like `consume`.
+   */
+  async withdraw(
+    nonce: string,
+    opts: { reason: WithdrawReason },
+  ): Promise<{ ok: boolean; reason?: AuthorizationRefusal }> {
+    const { res } = await this.authed(`/authorize/${encodeURIComponent(nonce)}/withdraw`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reason: opts.reason }),
+    })
+    if (res.ok) {
+      const body: unknown = await res.json().catch(() => null)
+      return isRecord(body) && body.ok === true ? { ok: true } : { ok: false }
+    }
+    return refusalOf(res)
   }
 
   /**

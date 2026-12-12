@@ -26,6 +26,7 @@ import {
   trustAnchorEnrolledDeviceKeys,
 } from "../dist/trust-anchor.js"
 import { approverAnchor, requirementFor, type TrustBundle, verifyTrustBundle } from "../dist/trust-bundle.js"
+import { DUAL_SIG_ALG, signDual, verifyDualSignature } from "@intyga/verify"
 
 const V = JSON.parse(
   fs.readFileSync(
@@ -87,6 +88,25 @@ const sign = (id: string, kind: string, payload: string) =>
     })
     .toString("base64")
 const GATEWAY_JWK = V.gatewayJwk as webcrypto.JsonWebKey
+/** ADR 032 dual keys: P-256 from `p256Seed` (keyDerivation), ML-DSA-65 from ξ = SHA-256(mlDsaSeed). */
+type DualKey = { did: string; p256Seed: string; mlDsaSeed: string; publicKey: string }
+const dualKeyOf = (id: string): DualKey => {
+  const k = V.dualKeys?.[id] as DualKey | undefined
+  if (!k) throw new Error(`no dual key ${id}`)
+  return k
+}
+function mlDsaFromSeed(seed: string): crypto.KeyObject {
+  const xi = crypto.createHash("sha256").update(seed, "utf8").digest()
+  return crypto.createPrivateKey({
+    key: Buffer.concat([Buffer.from("3034020100300b060960864801650304031204228020", "hex"), xi]),
+    format: "der",
+    type: "pkcs8",
+  })
+}
+const dualPrivate = (id: string) => {
+  const k = dualKeyOf(id)
+  return { p256: keyFromSeed(k.p256Seed), mlDsa: mlDsaFromSeed(k.mlDsaSeed) }
+}
 /** Every refusal carries the reference reason: exact `reason`, or `reasonPrefix` where the text embeds a library message. */
 function assertReason(c: { name: string; reason?: string; reasonPrefix?: string }, got: string | undefined) {
   if (c.reason !== undefined) assert.equal(got, localized(c.reason), `${c.name}: reason`)
@@ -114,7 +134,10 @@ describe("offline-approval vectors", () => {
 
   it("trustBundle", () => {
     for (const c of V.trustBundle) {
-      const r = verifyTrustBundle(c.jws, c.gatewayJwk ?? GATEWAY_JWK, { asOf: new Date(c.asOf) })
+      const r = verifyTrustBundle(c.jws, c.gatewayJwk ?? GATEWAY_JWK, {
+        asOf: new Date(c.asOf),
+        ...(c.gatewayPqJwk !== undefined ? { gatewayPqJwk: c.gatewayPqJwk, pqSignature: c.pqSignature } : {}),
+      })
       assert.equal(r.ok, c.ok, `${c.name}: ${r.reason}`)
       if (c.ok) assert.deepEqual(r.bundle, c.bundle, c.name)
       else assertReason(c, r.reason)
@@ -251,8 +274,38 @@ describe("offline-approval vectors", () => {
     }
   })
 
+  it("derives every published dual key from its seeds", () => {
+    for (const [id, k] of Object.entries((V.dualKeys ?? {}) as Record<string, DualKey>)) {
+      const pub = (key: crypto.KeyObject) =>
+        crypto
+          .createPublicKey(key.export({ format: "pem", type: "pkcs8" }) as string)
+          .export({ format: "der", type: "spki" })
+      const { p256, mlDsa } = dualPrivate(id)
+      assert.equal(Buffer.concat([pub(p256), pub(mlDsa)]).toString("base64"), k.publicKey, id)
+    }
+  })
+
   it("signChallenge", () => {
     for (const c of V.signChallenge) {
+      if (c.signer?.dualKey) {
+        const r = signChallengeEnvelope(c.envelope, {
+          privateKey: dualPrivate(c.signer.dualKey),
+          signerDid: c.signerDid,
+          asOf: new Date(c.asOf),
+        })
+        assert.equal(r.ok, c.ok, `${c.name}: ${r.reason}`)
+        if (!c.ok) {
+          assertReason(c, r.reason)
+          continue
+        }
+        const w = decodeSignatureEnvelope(r.envelope ?? "").witness
+        assert.equal(w?.signerDid, c.expect.signerDid)
+        assert.equal(w?.signerPublicKey, c.expect.signerPublicKey)
+        assert.equal(w?.sigAlg, c.expect.sigAlg)
+        const payload = decodeChallengeEnvelope(c.envelope).challenge?.canonicalPayload ?? ""
+        assert.ok(verifyDualSignature(c.expect.signerPublicKey, payload, w?.signature ?? ""), c.name)
+        continue
+      }
       const r = signChallengeEnvelope(c.envelope, {
         privateKey: keyFromSeed(keyOf(c.signer.person, c.signer.key).seed),
         signerDid: c.signerDid,
@@ -291,7 +344,11 @@ describe("offline-approval vectors", () => {
       for (const c of V.offlineApproval) {
         const dir = fs.mkdtempSync(path.join(scratch, "case-"))
         fs.writeFileSync(path.join(dir, "trust-bundle.jws"), c.bundleJws ?? V.bundleJws)
-        fs.writeFileSync(path.join(dir, "gateway-key.jwk.json"), JSON.stringify(V.gatewayJwk))
+        fs.writeFileSync(path.join(dir, "gateway-key.jwk.json"), JSON.stringify(c.gatewayJwk ?? V.gatewayJwk))
+        if (c.pqSignature !== undefined)
+          fs.writeFileSync(path.join(dir, "trust-bundle-pq.jws"), c.pqSignature)
+        if (c.gatewayPqJwk !== undefined)
+          fs.writeFileSync(path.join(dir, "gateway-pq-key.jwk.json"), JSON.stringify(c.gatewayPqJwk))
         let delegationDir: string | undefined
         if (c.delegation || c.delegationArtifacts) {
           const currentDelegationDir = path.join(dir, "delegations")
@@ -322,15 +379,27 @@ describe("offline-approval vectors", () => {
           asOf: new Date(c.asOf),
           warn: () => {},
           collectSignatures: async (challenge) =>
-            c.signers.map((s: { raw?: string; person: string; key: string; claimDid?: string }) =>
-              s.raw !== undefined
-                ? s.raw
-                : encodeSignatureEnvelope({
-                    signerDid: person(s.claimDid ?? s.person).did,
-                    signerPublicKey: keyOf(s.person, s.key).spki,
-                    signature: sign(s.person, s.key, challenge.canonicalPayload),
-                    sigAlg: "ES256",
-                  }),
+            c.signers.map(
+              (s: { raw?: string; person: string; key: string; claimDid?: string; dualKey?: string }) =>
+                s.raw !== undefined
+                  ? s.raw
+                  : s.dualKey !== undefined
+                    ? encodeSignatureEnvelope({
+                        signerDid: dualKeyOf(s.dualKey).did,
+                        signerPublicKey: dualKeyOf(s.dualKey).publicKey,
+                        signature: signDual(
+                          challenge.canonicalPayload,
+                          dualPrivate(s.dualKey).p256,
+                          dualPrivate(s.dualKey).mlDsa,
+                        ),
+                        sigAlg: DUAL_SIG_ALG,
+                      })
+                    : encodeSignatureEnvelope({
+                        signerDid: person(s.claimDid ?? s.person).did,
+                        signerPublicKey: keyOf(s.person, s.key).spki,
+                        signature: sign(s.person, s.key, challenge.canonicalPayload),
+                        sigAlg: "ES256",
+                      }),
             ),
         })
         assert.equal(r.ok, c.ok, `${c.name}: ${r.reason}`)

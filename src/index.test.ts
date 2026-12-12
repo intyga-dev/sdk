@@ -12,13 +12,15 @@ process.env.HOME = home
 process.env.USERPROFILE = home
 
 // The BUILT module (run `pnpm build` first), matching cli.test.ts — see policy.test.ts for why.
-const { IntygaClient } = await import("../dist/index.js")
+const { IntygaClient, AUTHORIZATION_REFUSALS } = await import("../dist/index.js")
+type WithdrawReason = import("./index.ts").WithdrawReason
 type GatewayRefused = import("./index.ts").GatewayRefused
 
 interface Reply {
   status?: number
   body?: unknown
   text?: string
+  headers?: Record<string, string>
 }
 
 interface Call {
@@ -45,6 +47,7 @@ function stubFetch(handler: (call: Call) => Reply) {
     return {
       ok: status >= 200 && status < 300,
       status,
+      headers: new Headers(reply.headers ?? {}),
       json: async () => reply.body,
       text: async () => reply.text ?? JSON.stringify(reply.body ?? ""),
     } as Response
@@ -323,19 +326,76 @@ test("consume re-binds the exact action at execution time", async (t) => {
   })
 })
 
-test("consume returns the gateway's refusal instead of throwing", async (t) => {
-  // A tampered/replayed consume answers 409 with a reason; callers branch on `ok`, so the body
-  // must reach them rather than becoming an exception.
+// What the gateway really sends for a refusal: a 409 whose BODY is the public error envelope (it
+// carries no reason, by design) and whose `x-intyga-refusal` HEADER names the cause as a closed code.
+// This test used to stub a `{ ok: false, reason }` body the gateway never produced, which hid that
+// `consume` returned `ok: undefined` and a CLI message ending in "undefined".
+const CONFLICT_ENVELOPE = {
+  error: {
+    code: "CONFLICT",
+    message: "The operation cannot be completed in its current state.",
+    requestId: "r",
+  },
+}
+const refusalVectors = JSON.parse(
+  fs.readFileSync(
+    new URL("../vectors/authorization-refusal-vectors.json", import.meta.url),
+    "utf8",
+  ),
+) as {
+  header: string
+  refusals: string[]
+  withdrawReasons: string[]
+  withdraw: { method: string; path: string; body: { reason: WithdrawReason }; response: unknown }
+  cases: Array<{ name: string; status: number; header: string | null; refusal: string | null }>
+}
+
+test("the refusal codes are the shared contract's, exactly", () => {
+  assert.deepEqual([...AUTHORIZATION_REFUSALS], refusalVectors.refusals)
+})
+
+for (const vector of refusalVectors.cases) {
+  test(`consume reports a refusal by its header code, never by its body: ${vector.name}`, async (t) => {
+    const f = stubFetch(() => ({
+      status: vector.status,
+      body: CONFLICT_ENVELOPE,
+      headers: vector.header === null ? {} : { [refusalVectors.header]: vector.header },
+    }))
+    t.after(f.restore)
+    const c = new IntygaClient({ gatewayUrl: GW, token: "t" })
+    assert.deepEqual(
+      await c.consume("n", { target: "test-rp", actionType: "a" }),
+      vector.refusal === null ? { ok: false } : { ok: false, reason: vector.refusal },
+    )
+  })
+}
+
+test("consume permits execution only on an explicit ok: true from a 2xx", async (t) => {
+  const f = stubFetch(() => ({ body: { ok: "yes" } }))
+  t.after(f.restore)
+  const c = new IntygaClient({ gatewayUrl: GW, token: "t" })
+  assert.deepEqual(await c.consume("n", { target: "test-rp", actionType: "a" }), { ok: false })
+})
+
+test("withdraw posts the closed reason to the challenge's withdraw route", async (t) => {
+  const f = stubFetch(() => ({ body: refusalVectors.withdraw.response }))
+  t.after(f.restore)
+  const c = new IntygaClient({ gatewayUrl: GW, token: "t" })
+  assert.deepEqual(await c.withdraw("n 1", { reason: refusalVectors.withdraw.body.reason }), { ok: true })
+  assert.equal(f.calls[0]!.method, refusalVectors.withdraw.method)
+  assert.equal(f.calls[0]!.url, `${GW}${refusalVectors.withdraw.path.replace("{nonce}", "n%201")}`)
+  assert.deepEqual(f.calls[0]!.body, refusalVectors.withdraw.body)
+})
+
+test("a refused withdraw returns its code instead of throwing", async (t) => {
   const f = stubFetch(() => ({
     status: 409,
-    body: { ok: false, reason: "already consumed" },
+    body: CONFLICT_ENVELOPE,
+    headers: { [refusalVectors.header]: "already_used" },
   }))
   t.after(f.restore)
   const c = new IntygaClient({ gatewayUrl: GW, token: "t" })
-  assert.deepEqual(await c.consume("n", { actionType: "a" }), {
-    ok: false,
-    reason: "already consumed",
-  })
+  assert.deepEqual(await c.withdraw("n", { reason: "not_needed" }), { ok: false, reason: "already_used" })
 })
 
 test("requireApproval polls until the challenge resolves", async (t) => {

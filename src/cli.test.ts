@@ -6,6 +6,7 @@ import os from "node:os"
 import path from "node:path"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
+import { verifyDualSignature } from "@intyga/verify"
 
 // The GitHub Action relies on the CLI's exit-code contract: 0 when it succeeds/prints help, non-zero
 // when the request is malformed or approval fails. These spawn the BUILT binary (run `pnpm build` first).
@@ -56,6 +57,44 @@ test("keygen --out writes key files and exits 0", () => {
     assert.ok(fs.existsSync(`${prefix}.private.key`))
     assert.equal(fs.statSync(tmp).mode & 0o777, 0o700)
     assert.equal(fs.statSync(`${prefix}.private.key`).mode & 0o777, 0o600)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test("keygen --out writes the hybrid v2 org key file and both public keys (ADR 032)", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "intyga-keygen-test-"))
+  const prefix = path.join(tmp, "org")
+  try {
+    const r = run(["keygen", "--out", prefix])
+    assert.equal(r.status, 0, r.stderr)
+    const file = JSON.parse(fs.readFileSync(`${prefix}.private.key`, "utf8")) as Record<string, unknown>
+    assert.deepEqual(Object.keys(file).sort(), ["format", "mlKem768Seed", "rsaPkcs8"])
+    assert.equal(file.format, "intyga-org-key-v2")
+    assert.equal(Buffer.from(fs.readFileSync(`${prefix}.pq-public.key`, "utf8"), "base64").length, 1184)
+    assert.equal(fs.statSync(`${prefix}.pq-public.key`).mode & 0o777, 0o600)
+    assert.ok(!r.stdout.includes(String(file.mlKem768Seed)) && !r.stdout.includes(String(file.rsaPkcs8)))
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test("keygen --offline --pq writes a dual offline key and prints its proof (ADR 032)", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "intyga-keygen-test-"))
+  const prefix = path.join(tmp, "approver")
+  try {
+    const did = "did:intyga:person:alice"
+    const r = run(["keygen", "--offline", "--pq", "--out", prefix, "--did", did])
+    assert.equal(r.status, 0, r.stderr)
+    const pem = fs.readFileSync(`${prefix}.private.pem`, "utf8")
+    assert.equal(pem.match(/-----BEGIN PRIVATE KEY-----/g)?.length, 2)
+    assert.equal(fs.statSync(`${prefix}.private.pem`).mode & 0o777, 0o600)
+    const publicKey = fs.readFileSync(`${prefix}.public.key`, "utf8").trim()
+    assert.equal(Buffer.from(publicKey, "base64").length, 2065)
+    assert.doesNotMatch(r.stdout, /PRIVATE KEY/)
+    const proof = r.stdout.split("\n").find((l) => /^[A-Za-z0-9+/]{4000,}={0,2}$/.test(l))
+    assert.ok(proof, "proof printed")
+    assert.ok(verifyDualSignature(publicKey, `intyga-offline-signing-key:v1:${did}`, proof))
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

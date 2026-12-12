@@ -26,7 +26,15 @@ import fs from "node:fs"
 import path from "node:path"
 import { ensurePrivateDir, writePrivateFile } from "./secure-files.js"
 import type { ApproverTrustAnchor, ApprovalRequirementAttestation } from "@intyga/verify"
-import { parseRfc3339Ms, SIGNER_CLASS_HUMAN, validControllerDid, validSignerExclusions } from "@intyga/verify"
+import {
+  ML_DSA_65_SPKI_PREFIX_HEX,
+  mlDsaSupported,
+  parseRfc3339Ms,
+  SIGNER_CLASS_HUMAN,
+  signingKeyAliasIdentity,
+  validControllerDid,
+  validSignerExclusions,
+} from "@intyga/verify"
 
 /** Bundle `type` discriminator, inside the signed JWS payload. */
 export const DIV_TRUST_BUNDLE_TYPE = "div-trust-bundle-v1"
@@ -75,13 +83,22 @@ export interface BundlePolicy extends PolicyRule {
    * under a rule that sets it (an offline key is not an enrolled approver device).
    */
   requireEnrolledDevice?: true
+  /**
+   * DIV §5a.4 / ADR 032: only in a version 3 bundle, only as `true`, never with a hardware
+   * requirement. No offline challenge can be created under it (an offline approval cannot require a
+   * post-quantum witness).
+   */
+  requirePostQuantum?: true
   /** Which approvers are eligible for THIS pattern. A subset of `approvers`. */
   approverDids: string[]
 }
 
 export interface TrustBundle {
-  /** `2` exactly when some policy entry carries `requireEnrolledDevice` (DIV §5a.4). */
-  v: 1 | 2
+  /**
+   * `3` exactly when some policy entry carries `requirePostQuantum`; otherwise `2` exactly when some
+   * entry carries `requireEnrolledDevice`; otherwise `1` (DIV §5a.4).
+   */
+  v: 1 | 2 | 3
   type: typeof DIV_TRUST_BUNDLE_TYPE
   tenantId: string
   /** Pinned by the bundle signature; never inferred from a delegation receipt. */
@@ -128,10 +145,100 @@ export interface TrustBundleFiles {
   jws: string
   /** The gateway public key, as a JWK, PINNED when the bundle was exported. */
   gatewayJwk: webcrypto.JsonWebKey
+  /** Optional ML-DSA-65 co-signature (`pqSignature`, a compact JWS over the same payload). */
+  pqSignature?: string
+  /**
+   * Optional pinned gateway ML-DSA-65 key (JWK `kty: "AKP"`). When saved, loading REQUIRES and
+   * verifies `pqSignature` in addition to RS256.
+   */
+  gatewayPqJwk?: webcrypto.JsonWebKey
 }
 
 const BUNDLE_FILE = "trust-bundle.jws"
 const KEY_FILE = "gateway-key.jwk.json"
+const PQ_BUNDLE_FILE = "trust-bundle-pq.jws"
+const PQ_KEY_FILE = "gateway-pq-key.jwk.json"
+
+/** ADR 032 / DIV §5a.4 refusal texts for the `pqSignature` co-signature. Identical in every SDK. */
+export const PQ_KEY_MALFORMED_REASON =
+  'pinned gateway ML-DSA-65 key must be a public JWK with kty "AKP", alg "ML-DSA-65" and a 1952-byte pub'
+export const PQ_UNSUPPORTED_REASON =
+  "a gateway ML-DSA-65 key is pinned, but this runtime has no ML-DSA-65 support — refusing the bundle"
+export const PQ_SIGNATURE_MISSING_REASON =
+  "trust bundle has no pqSignature, but a gateway ML-DSA-65 key is pinned"
+export const PQ_SIGNATURE_MALFORMED_REASON = "trust bundle pqSignature is not a compact JWS"
+export const PQ_SIGNATURE_HEADER_REASON = "trust bundle pqSignature header is not a JSON object"
+export const PQ_SIGNATURE_PAYLOAD_REASON =
+  "trust bundle pqSignature covers a different payload than the RS256 signature"
+export const PQ_SIGNATURE_INVALID_REASON =
+  "trust bundle pqSignature does not verify against the pinned gateway ML-DSA-65 key"
+
+const ML_DSA_65_PUBLIC_KEY_LENGTH = 1952
+
+/** The pinned AKP JWK as an ML-DSA-65 public key, or null when it is not exactly that shape. */
+function pqKeyFromJwk(jwk: unknown): crypto.KeyObject | null {
+  if (!jwk || typeof jwk !== "object" || Array.isArray(jwk)) return null
+  const k = jwk as Record<string, unknown>
+  // A private key in the pinned file is a provisioning error, never a key to verify with.
+  if (k.kty !== "AKP" || k.alg !== "ML-DSA-65" || typeof k.pub !== "string" || k.priv !== undefined)
+    return null
+  // Unpadded base64url only (RFC 7515 §2), decoding to exactly the raw 1952-byte key.
+  if (!/^[A-Za-z0-9_-]+$/.test(k.pub)) return null
+  const raw = Buffer.from(k.pub, "base64url")
+  if (raw.length !== ML_DSA_65_PUBLIC_KEY_LENGTH || raw.toString("base64url") !== k.pub) return null
+  try {
+    const key = crypto.createPublicKey({
+      key: Buffer.concat([Buffer.from(ML_DSA_65_SPKI_PREFIX_HEX, "hex"), raw]),
+      format: "der",
+      type: "spki",
+    })
+    return key.asymmetricKeyType === "ml-dsa-65" ? key : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * DIV §5a.4 / ADR 032 decision 5: the ML-DSA-65 co-signature, checked only after RS256 verified.
+ * Header `alg` exactly `ML-DSA-65` (`kid` informational, never selects a key); payload segment
+ * byte-identical to the RS256 JWS's; pure ML-DSA-65, empty context, over the co-signature's own JWS
+ * signing input (RFC 9964).
+ */
+function pqSignatureProblem(
+  pqSignature: string | undefined,
+  gatewayPqJwk: unknown,
+  payloadB64: string,
+): string | null {
+  if (!mlDsaSupported()) return PQ_UNSUPPORTED_REASON
+  const key = pqKeyFromJwk(gatewayPqJwk)
+  if (!key) return PQ_KEY_MALFORMED_REASON
+  if (typeof pqSignature !== "string" || pqSignature.length === 0) return PQ_SIGNATURE_MISSING_REASON
+  const parts = pqSignature.trim().split(".")
+  if (parts.length !== 3) return PQ_SIGNATURE_MALFORMED_REASON
+  const [headerB64, pqPayloadB64, sigB64] = parts as [string, string, string]
+  let header: unknown
+  try {
+    const bytes = b64urlToBuffer(headerB64)
+    if (!bytes) throw new Error("not base64url")
+    header = JSON.parse(bytes.toString("utf8"))
+  } catch {
+    return PQ_SIGNATURE_HEADER_REASON
+  }
+  if (!header || typeof header !== "object" || Array.isArray(header)) return PQ_SIGNATURE_HEADER_REASON
+  const alg = (header as { alg?: unknown }).alg
+  if (alg !== "ML-DSA-65")
+    return `trust bundle pqSignature alg must be ML-DSA-65, got ${typeof alg === "string" ? alg : "(none)"}`
+  if (pqPayloadB64 !== payloadB64) return PQ_SIGNATURE_PAYLOAD_REASON
+  const signature = b64urlToBuffer(sigB64)
+  if (!signature) return PQ_SIGNATURE_INVALID_REASON
+  try {
+    return crypto.verify(null, Buffer.from(`${headerB64}.${pqPayloadB64}`, "utf8"), key, signature)
+      ? null
+      : PQ_SIGNATURE_INVALID_REASON
+  } catch {
+    return PQ_SIGNATURE_INVALID_REASON
+  }
+}
 
 /**
  * Strict base64url (RFC 7515 §2; optional `=` padding tolerated as the envelopes do), or null.
@@ -154,7 +261,13 @@ function b64urlToBuffer(s: string): Buffer | null {
 export function verifyTrustBundle(
   jws: string,
   gatewayJwk: webcrypto.JsonWebKey,
-  opts: { asOf?: Date } = {},
+  opts: {
+    asOf?: Date
+    /** The bundle's ML-DSA-65 co-signature, when exported (ADR 032). Ignored without `gatewayPqJwk`. */
+    pqSignature?: string
+    /** A PINNED gateway ML-DSA-65 key (AKP JWK). When given, `pqSignature` is required and verified. */
+    gatewayPqJwk?: webcrypto.JsonWebKey
+  } = {},
 ): { ok: boolean; reason?: string; bundle?: TrustBundle } {
   const parts = jws.split(".")
   if (parts.length !== 3) return { ok: false, reason: "trust bundle is not a compact JWS" }
@@ -201,6 +314,11 @@ export function verifyTrustBundle(
   }
   if (!verified)
     return { ok: false, reason: "trust bundle signature does not verify against the pinned gateway key" }
+  // ADR 032: with a pinned ML-DSA-65 key the co-signature is required, after RS256 has passed.
+  if (opts.gatewayPqJwk !== undefined) {
+    const pqProblem = pqSignatureProblem(opts.pqSignature, opts.gatewayPqJwk, payloadB64)
+    if (pqProblem) return { ok: false, reason: pqProblem }
+  }
 
   let bundle: TrustBundle
   try {
@@ -212,12 +330,17 @@ export function verifyTrustBundle(
   }
   if (!bundle || typeof bundle !== "object" || Array.isArray(bundle))
     return { ok: false, reason: "invalid trust bundle payload" }
-  // DIV §5a.4: version 2 exists only to carry requireEnrolledDevice, so a version 2 bundle with no
-  // such entry is an unsupported version — one policy has one form, and the refusal (and its order)
-  // stays exactly what a version 1 reader reports for any unknown version.
+  // DIV §5a.4: version 2 exists only to carry requireEnrolledDevice and version 3 only to carry
+  // requirePostQuantum, so a version 2 bundle with no device entry (or with a post-quantum entry) and
+  // a version 3 bundle with no post-quantum entry are unsupported versions — one policy has one form,
+  // and the refusal (and its order) stays exactly what a version 1 reader reports for any unknown one.
   const deviceRule =
     Array.isArray(bundle.policy) && bundle.policy.some((r) => r?.requireEnrolledDevice === true)
-  if (bundle.type !== DIV_TRUST_BUNDLE_TYPE || (bundle.v !== 1 && !(bundle.v === 2 && deviceRule)))
+  const pqRule = Array.isArray(bundle.policy) && bundle.policy.some((r) => r?.requirePostQuantum === true)
+  if (
+    bundle.type !== DIV_TRUST_BUNDLE_TYPE ||
+    (bundle.v !== 1 && !(bundle.v === 2 && deviceRule && !pqRule) && !(bundle.v === 3 && pqRule))
+  )
     return { ok: false, reason: "unsupported trust bundle type or version" }
   if (typeof bundle.tenantId !== "string" || bundle.tenantId.length === 0)
     return { ok: false, reason: "trust bundle tenantId must be a non-empty string" }
@@ -250,8 +373,14 @@ export function verifyTrustBundle(
   )
     return { ok: false, reason: "invalid bundle approver keys" }
   // A key listed as both ordinary and offline-only would undo the split the second list exists for.
-  const ordinaryKeys = new Set(bundle.approvers.flatMap((a) => a.publicKeys))
-  if (bundle.approvers.some((a) => (a.offlinePublicKeys ?? []).some((k) => ordinaryKeys.has(k))))
+  // Compared by alias identity (ADR 032): a dual key and its P-256 component, or two dual keys sharing
+  // one, are the same key here, as are two encodings of one P-256 key.
+  const ordinaryKeys = new Set(bundle.approvers.flatMap((a) => a.publicKeys.map(signingKeyAliasIdentity)))
+  if (
+    bundle.approvers.some((a) =>
+      (a.offlinePublicKeys ?? []).some((k) => ordinaryKeys.has(signingKeyAliasIdentity(k))),
+    )
+  )
     return { ok: false, reason: "trust bundle lists an offline signing key as an ordinary key" }
   if (bundle.controllerKeys !== undefined && !validControllerKeys(bundle.controllerKeys))
     return { ok: false, reason: "trust bundle carries malformed controller key facts" }
@@ -311,6 +440,9 @@ export function saveTrustBundle(dir: string, files: TrustBundleFiles): void {
   ensurePrivateDir(dir)
   writePrivateFile(path.join(dir, BUNDLE_FILE), files.jws)
   writePrivateFile(path.join(dir, KEY_FILE), `${JSON.stringify(files.gatewayJwk, null, 2)}\n`)
+  if (files.pqSignature !== undefined) writePrivateFile(path.join(dir, PQ_BUNDLE_FILE), files.pqSignature)
+  if (files.gatewayPqJwk !== undefined)
+    writePrivateFile(path.join(dir, PQ_KEY_FILE), `${JSON.stringify(files.gatewayPqJwk, null, 2)}\n`)
 }
 
 /**
@@ -323,6 +455,23 @@ export function loadTrustBundle(
   dir: string,
   opts: { asOf?: Date } = {},
 ): { ok: boolean; reason?: string; bundle?: TrustBundle } {
+  // ADR 032: a pinned ML-DSA-65 key file makes the co-signature mandatory; the co-signature file
+  // alone (no pinned key) is ignored.
+  let gatewayPqJwk: webcrypto.JsonWebKey | undefined
+  let pqSignature: string | undefined
+  const pqKeyPath = path.join(dir, PQ_KEY_FILE)
+  if (fs.existsSync(pqKeyPath)) {
+    try {
+      gatewayPqJwk = JSON.parse(fs.readFileSync(pqKeyPath, "utf8")) as webcrypto.JsonWebKey
+    } catch {
+      return { ok: false, reason: PQ_KEY_MALFORMED_REASON }
+    }
+    try {
+      pqSignature = fs.readFileSync(path.join(dir, PQ_BUNDLE_FILE), "utf8").trim()
+    } catch {
+      pqSignature = undefined
+    }
+  }
   let jws: string
   let jwk: webcrypto.JsonWebKey
   try {
@@ -338,7 +487,10 @@ export function loadTrustBundle(
   } catch {
     return { ok: false, reason: `no pinned gateway key at ${path.join(dir, KEY_FILE)}` }
   }
-  return verifyTrustBundle(jws, jwk, opts)
+  return verifyTrustBundle(jws, jwk, {
+    ...opts,
+    ...(gatewayPqJwk !== undefined ? { gatewayPqJwk, pqSignature } : {}),
+  })
 }
 
 /**
@@ -399,7 +551,7 @@ export function requirementFor(
   requesterDid?: string,
 ): { requirement: ApprovalRequirementAttestation; approverDids: string[] } | null {
   if (
-    (bundle?.v !== 1 && bundle?.v !== 2) ||
+    (bundle?.v !== 1 && bundle?.v !== 2 && bundle?.v !== 3) ||
     bundle.type !== DIV_TRUST_BUNDLE_TYPE ||
     (bundle.unmatchedActionPolicy !== "DENY" && bundle.unmatchedActionPolicy !== "BASELINE") ||
     !Array.isArray(bundle.policy) ||
@@ -448,6 +600,7 @@ export function requirementFor(
       // Carried, never dropped: the offline ceremony refuses it explicitly (DIV §5a.3 step 4) and a
       // relying party's step-3d floor built from this requirement keeps demanding it.
       ...(winner.requireEnrolledDevice === true ? { requireEnrolledDevice: true } : {}),
+      ...(winner.requirePostQuantum === true ? { requirePostQuantum: true } : {}),
       signerClass: SIGNER_CLASS_HUMAN,
     },
     approverDids: winner.approverDids ?? [],
@@ -460,7 +613,19 @@ function validBundlePolicy(value: unknown, version: number): value is BundlePoli
   if (p.signerClass !== "human") return false
   // DIV §5a.4: version 2 admits `requireEnrolledDevice: true` and nothing else under that key; a
   // version 1 bundle never carries it, so an older reader cannot meet it read as weaker.
-  if (Object.hasOwn(p, "requireEnrolledDevice") && (version !== 2 || p.requireEnrolledDevice !== true))
+  if (
+    Object.hasOwn(p, "requireEnrolledDevice") &&
+    ((version !== 2 && version !== 3) || p.requireEnrolledDevice !== true)
+  )
+    return false
+  // ADR 032: version 3 only, only `true`, and never with a hardware requirement no dual witness meets.
+  if (
+    Object.hasOwn(p, "requirePostQuantum") &&
+    (version !== 3 ||
+      p.requirePostQuantum !== true ||
+      p.requireHardwareKey === true ||
+      (Array.isArray(p.allowedAaguids) && p.allowedAaguids.length > 0))
+  )
     return false
   if (p.excludedSignerDids !== undefined && !validSignerExclusions(p.excludedSignerDids)) return false
   if (

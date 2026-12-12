@@ -4,8 +4,15 @@ import type { webcrypto } from "node:crypto"
 import fs from "node:fs"
 // Paths come from the SDK so this writer and the `token()` reader can never drift apart.
 import { type ApprovalResult, CREDENTIALS_FILE, INTYGA_DIR, IntygaClient } from "./index.js"
-import { decodeChallengeEnvelope, loadTrustBundle, saveTrustBundle, signChallengeEnvelope } from "./index.js"
-import { blobHash, encryptPolicy, generateOrgKeypair } from "./policy.js"
+import {
+  decodeChallengeEnvelope,
+  generateDualOfflineKey,
+  loadTrustBundle,
+  offlineSigningKeyProof,
+  saveTrustBundle,
+  signChallengeEnvelope,
+} from "./index.js"
+import { blobHash, encryptPolicy, generateHybridOrgKeypair } from "./policy.js"
 import { ensurePrivateDir, writePrivateFile } from "./secure-files.js"
 import { assertGatewayUrl, GATEWAY_TIMEOUT_MS, isRedirect, redirectHint } from "./transport.js"
 import type { ApproverTrustAnchor, RequirementFloor } from "@intyga/verify"
@@ -673,7 +680,7 @@ async function pollVerifyConsume(
 
   if (consume) {
     const c = await client.consume(nonce, { target, actionType, params })
-    if (!c.ok) die(`Failed to consume authorization: ${c.reason}`)
+    if (!c.ok) die(`Failed to consume authorization: ${c.reason ?? "the gateway refused the redemption"}`)
     console.log("✓ Authorization CONSUMED.")
     writeEvidence(true)
   }
@@ -786,11 +793,57 @@ async function main() {
   switch (cmd) {
     case "keygen": {
       const out = arg("out")
+      if (rest.includes("--offline")) {
+        // An approver's OFFLINE SIGNING KEY (DIV §5a), not the organization policy key below. With
+        // --pq it is a dual ES256+ML-DSA-65 key (ADR 032): one PEM file with two PKCS#8 blocks,
+        // P-256 first. The public key and (with --did) the registration proof are public values.
+        if (!out)
+          die(
+            "usage: intyga keygen --offline [--pq] --out <prefix> [--did <your-did>] (private keys are never printed)",
+          )
+        const did = arg("did")
+        if (did !== undefined && !did.startsWith("did:")) die("--did must be a DID")
+        let privatePem: string
+        let publicKey: string
+        try {
+          if (rest.includes("--pq")) {
+            ;({ privatePem, publicKey } = generateDualOfflineKey())
+          } else {
+            const kp = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" })
+            privatePem = kp.privateKey.export({ format: "pem", type: "pkcs8" }) as string
+            publicKey = kp.publicKey.export({ format: "der", type: "spki" }).toString("base64")
+          }
+        } catch (err) {
+          die((err as Error).message)
+        }
+        writePrivateFile(`${out}.private.pem`, privatePem)
+        writePrivateFile(`${out}.public.key`, `${publicKey}\n`)
+        console.log(`wrote ${out}.public.key and ${out}.private.pem`)
+        if (did !== undefined) {
+          const { proof } = offlineSigningKeyProof(privatePem, did)
+          console.log(`proof of possession for ${did}:`)
+          console.log(proof)
+        }
+        console.log(
+          "Register the PUBLIC key (and the proof) in the console. Keep the PRIVATE key on the offline device.",
+        )
+        return
+      }
       if (!out) die("usage: intyga keygen --out <private-key-prefix> (private keys are never printed)")
-      const kp = generateOrgKeypair()
+      // ADR 032 decision 6: the org key is hybrid — RSA plus ML-KEM-768. The private file is the v2
+      // JSON key file ({"format":"intyga-org-key-v2","rsaPkcs8":…,"mlKem768Seed":…}).
+      let kp: ReturnType<typeof generateHybridOrgKeypair>
+      try {
+        kp = generateHybridOrgKeypair()
+      } catch (err) {
+        die((err as Error).message)
+      }
       writePrivateFile(`${out}.public.key`, kp.publicKey)
+      writePrivateFile(`${out}.pq-public.key`, kp.pqPublicKey)
       writePrivateFile(`${out}.private.key`, kp.privateKey)
-      console.log(`wrote ${out}.public.key and ${out}.private.key`)
+      console.log(`wrote ${out}.public.key, ${out}.pq-public.key and ${out}.private.key`)
+      console.log(`RSA public key (base64 SPKI): ${kp.publicKey}`)
+      console.log(`ML-KEM-768 public key (base64): ${kp.pqPublicKey}`)
       console.log(
         "Upload the PUBLIC key to Intyga. Keep the PRIVATE key off Intyga — it decrypts your policies.",
       )
@@ -799,12 +852,17 @@ async function main() {
     case "policy-encrypt": {
       const manifestPath = rest.find((a) => !a.startsWith("--"))
       const pubkeyPath = arg("pubkey")
+      const pqPubkeyPath = arg("pq-pubkey")
       if (!manifestPath || !pubkeyPath)
-        die("usage: intyga policy-encrypt <manifest.json> --pubkey <public.key>")
+        die(
+          "usage: intyga policy-encrypt <manifest.json> --pubkey <public.key> [--pq-pubkey <pq-public.key>]",
+        )
       const plaintext = fs.readFileSync(manifestPath, "utf8")
       JSON.parse(plaintext) // fail fast on invalid JSON
       const pub = fs.readFileSync(pubkeyPath, "utf8").trim()
-      const blob = encryptPolicy(pub, plaintext)
+      // v2 (hybrid RSA-OAEP + ML-KEM-768) when the org's ML-KEM public key is given; v1 otherwise.
+      const pqPub = pqPubkeyPath ? fs.readFileSync(pqPubkeyPath, "utf8").trim() : null
+      const blob = encryptPolicy(pub, plaintext, pqPub)
       const out = arg("out")
       const result = { encryptedBlob: blob, blobHash: blobHash(blob) }
       if (out) {
@@ -1464,11 +1522,21 @@ async function main() {
           reason?: string
           jws?: string
           gatewayJwk?: webcrypto.JsonWebKey
+          /** ADR 032: the ML-DSA-65 co-signature and the gateway key it is pinned to, when offered. */
+          pqSignature?: string
+          gatewayPqJwk?: webcrypto.JsonWebKey
         }
         if (!res.ok || !out.ok || !out.jws || !out.gatewayJwk)
           die(out.reason ?? `export failed (${res.status})`)
-        saveTrustBundle(dir, { jws: out.jws, gatewayJwk: out.gatewayJwk })
-        console.log(`wrote ${dir}/trust-bundle.jws and ${dir}/gateway-key.jwk.json`)
+        const pq =
+          typeof out.pqSignature === "string" && out.gatewayPqJwk
+            ? { pqSignature: out.pqSignature, gatewayPqJwk: out.gatewayPqJwk }
+            : {}
+        saveTrustBundle(dir, { jws: out.jws, gatewayJwk: out.gatewayJwk, ...pq })
+        console.log(
+          `wrote ${dir}/trust-bundle.jws and ${dir}/gateway-key.jwk.json` +
+            ("pqSignature" in pq ? ` (and the ML-DSA-65 co-signature with its pinned key)` : ""),
+        )
         console.log(
           "Keep these where your service can read them BEFORE an outage — it cannot fetch them during one.",
         )
@@ -1489,7 +1557,8 @@ async function main() {
           "",
           "Commands:",
           "  intyga keygen --out <prefix>",
-          "  intyga policy-encrypt <manifest.json> --pubkey <public.key> [--out <blob.json>]",
+          "  intyga keygen --offline [--pq] --out <prefix> [--did <your-did>]",
+          "  intyga policy-encrypt <manifest.json> --pubkey <public.key> [--pq-pubkey <pq-public.key>] [--out <blob.json>]",
           "  intyga login --did <did> [--gateway <url>]",
           '  intyga authorize "<action>" --gateway <url> --target <target> [--tenant <tenantId>] (--token <t> | --client-id <> --client-secret <>) [--type <actionType>] [--params <json>] [--timeout <s>] [--web <appUrl>] [--no-wait] [--no-open] [--consume] [--allow-auto-approved]',
           "  intyga await <nonce> --gateway <url> --target <target> [--tenant <tenantId>] [--type <t>] [--params <json>] [--timeout <s>] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--require-enrolled-device] [--evidence <file>]",

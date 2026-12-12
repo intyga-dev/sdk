@@ -1,9 +1,17 @@
 import assert from "node:assert/strict"
 import crypto from "node:crypto"
+import { readFileSync } from "node:fs"
 import { test } from "node:test"
 // Exercises the BUILT module (run `pnpm build` first), matching cli.test.ts: the sources use
 // NodeNext ".js" specifiers, which Node's type stripping does not remap back to ".ts".
-import { blobHash, decryptPolicy, encryptPolicy, generateOrgKeypair } from "../dist/policy.js"
+import {
+  blobHash,
+  decryptPolicy,
+  encryptPolicy,
+  generateHybridOrgKeypair,
+  generateOrgKeypair,
+  parseOrgKeyFile,
+} from "../dist/policy.js"
 
 // Off-platform policy crypto: RSA-OAEP(SHA-256) wrapping an AES-256-GCM key. The security claim is
 // that Intyga never sees plaintext, so what matters is that a blob only opens with the org's private
@@ -115,4 +123,69 @@ test("blobHash is the stable sha256 hex of the blob string", () => {
   assert.match(h, /^[0-9a-f]{64}$/)
   assert.equal(h, crypto.createHash("sha256").update(blob, "utf8").digest("hex"))
   assert.equal(h, blobHash(blob))
+})
+
+// ─── ADR 032 decision 6: policy blob v2 (hybrid RSA-OAEP + ML-KEM-768) ───────────────────────────
+
+interface PolicyV2Vectors {
+  keys: {
+    rsaPublicKeySpki: string
+    mlKem768PublicKey: string
+    privateKeyFile: string
+    legacyPrivateKeyFile: string
+  }
+  plaintext: string
+  blob: string
+  v1Blob: string
+  tamper: { name: string; blob: string; privateKeyFile?: string }[]
+}
+const v2 = JSON.parse(
+  readFileSync(new URL("../vectors/policy-v2-vectors.json", import.meta.url), "utf8"),
+) as PolicyV2Vectors
+
+test("v2 vector decrypts, and v1 still decrypts with both key-file formats", () => {
+  assert.equal(decryptPolicy(v2.keys.privateKeyFile, v2.blob), v2.plaintext)
+  assert.equal(decryptPolicy(v2.keys.privateKeyFile, v2.v1Blob), v2.plaintext)
+  assert.equal(decryptPolicy(v2.keys.legacyPrivateKeyFile, v2.v1Blob), v2.plaintext)
+})
+
+test("v2 vector: every tamper case is refused", () => {
+  assert.ok(v2.tamper.length >= 10)
+  for (const c of v2.tamper) {
+    assert.throws(
+      () => decryptPolicy(c.privateKeyFile ?? v2.keys.privateKeyFile, c.blob),
+      `accepted: ${c.name}`,
+    )
+  }
+})
+
+test("a legacy RSA-only key file is refused for v2 with a stated reason", () => {
+  assert.throws(() => decryptPolicy(v2.keys.legacyPrivateKeyFile, v2.blob), /v2 org key file/)
+})
+
+test("hybrid key set round-trips v2, and v1 without the ML-KEM key", () => {
+  const kp = generateHybridOrgKeypair()
+  assert.equal(Buffer.from(kp.pqPublicKey, "base64").length, 1184)
+  assert.ok(parseOrgKeyFile(kp.privateKey).mlKem768Seed)
+  const blob = encryptPolicy(kp.publicKey, MANIFEST, kp.pqPublicKey)
+  const parts = blob.split(".")
+  assert.equal(parts[0], "v2")
+  assert.equal(parts.length, 5)
+  assert.equal(Buffer.from(parts[2]!, "base64").length, 1088)
+  assert.equal(decryptPolicy(kp.privateKey, blob), MANIFEST)
+  assert.equal(decryptPolicy(kp.privateKey, encryptPolicy(kp.publicKey, MANIFEST)), MANIFEST)
+  // Encrypted to the vector's ML-KEM key, decryptable only with the vector's key file.
+  assert.throws(() =>
+    decryptPolicy(
+      kp.privateKey,
+      encryptPolicy(v2.keys.rsaPublicKeySpki, MANIFEST, v2.keys.mlKem768PublicKey),
+    ),
+  )
+  assert.equal(
+    decryptPolicy(
+      v2.keys.privateKeyFile,
+      encryptPolicy(v2.keys.rsaPublicKeySpki, MANIFEST, v2.keys.mlKem768PublicKey),
+    ),
+    MANIFEST,
+  )
 })

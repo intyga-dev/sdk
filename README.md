@@ -32,6 +32,24 @@ if (!spent.ok) throw new Error(`could not consume the approval: ${spent.reason ?
 // …safe to proceed; r.signatureHash is your non-repudiable receipt.
 ```
 
+A refused `consume` never throws. `reason` is a closed code (`AUTHORIZATION_REFUSALS`):
+`already_used` and `action_mismatch` are the caller's own (the second leaves the approval usable),
+`expired`, `withdrawn` and `standing_lost` (an approver left the workspace, or the key they signed
+with was revoked, after signing) need a new challenge. Anything the gateway did not name reads as
+`undefined`.
+
+If your own pre-execution check says no after the person signed, stand the approval down by its
+nonce instead of leaving it redeemable until it expires:
+
+```ts
+await intyga.withdraw(nonce, { reason: "execution_refused" }); // or "not_needed" | "superseded"
+```
+
+The challenge becomes `WITHDRAWN`, the gateway refuses any later `consume`, and the ledger records
+who withdrew it and why. This records what the requester said. It is not the approver changing
+their mind, and it does not reach a receipt already fetched: that still verifies offline until its
+signed expiry, so a service that verifies offline keeps its own used-nonce record.
+
 Works identically whether the token is a **human key** (backend/service) or an **agent key**. This
 is INTYGA as a general zero-trust gate for *any* backend action, not just agents.
 
@@ -64,6 +82,23 @@ import { policy } from "@intyga/sdk";
 const blob = policy.encryptPolicy(orgPublicKey, JSON.stringify(manifest));
 const hash = policy.blobHash(blob);          // matches the gateway's check
 ```
+
+Since 2.4.0 `intyga keygen --out org` writes a hybrid org key set (ADR 032): `org.public.key` (RSA),
+`org.pq-public.key` (ML-KEM-768) and a v2 `org.private.key` holding both private keys. Pass
+`--pq-pubkey org.pq-public.key` to `policy-encrypt` (or the ML-KEM key as `encryptPolicy`'s third
+argument) to write a v2 blob, which combines RSA-OAEP with ML-KEM-768; without it the blob is v1, as
+before. `decryptPolicy` reads v1 and v2. ML-KEM needs Node 24.7 or later; on an older runtime v2 is
+refused with a stated reason and v1 keeps working.
+
+## Post-quantum witnesses and offline keys (ADR 032)
+
+Receipt verification comes from `@intyga/verify` (hybrid `ES256+ML-DSA-65` witnesses,
+`requirePostQuantum`, `ML-DSA-65` anchors). On the offline-approval side, trust bundle version 3
+carries rules that set `requirePostQuantum` (such an action cannot be approved offline), a bundle
+exported with an ML-DSA-65 co-signature is checked against a pinned gateway ML-DSA-65 key
+(`gateway-pq-key.jwk.json`, `trust-bundle-pq.jws`), and `intyga keygen --offline --pq` writes a dual
+ES256+ML-DSA-65 offline signing key. ML-DSA-65 needs Node 24.8 or later; without it these inputs are
+refused with a stated reason, never accepted.
 
 ## CLI
 
