@@ -3,6 +3,13 @@
 All notable changes to `@intyga/sdk` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.5.0]
+
+- `intyga audit-verify` names a **late confirmation** (DEWP 1.3.0 §4.7.4) beside the nonce it
+  belongs to: a trusted source saw the effect after the evidence window. It does not count as
+  confirmed, and `--require-execution-confirmed` still fails on a nonce that has nothing else.
+- Requires `@intyga/verify` 2.6.0, which reports the finding.
+
 ## [2.4.0]
 
 - **Refused redemption now names its cause.** `consume` returns `{ ok: false, reason }` where

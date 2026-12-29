@@ -1298,6 +1298,9 @@ async function main() {
               e.lateContradiction.length > 0
                 ? `LATE CONTRADICTION seq ${e.lateContradiction.join(", ")} — a trusted source saw the action not take effect after the window; escalate`
                 : null,
+              e.lateConfirmation.length > 0
+                ? `late confirmation seq ${e.lateConfirmation.join(", ")} — a trusted source saw the effect after the window; it does not count as confirmed`
+                : null,
             ].filter((f): f is string => f !== null)
             console.log(
               `    nonce ${nonce}: ${e.status.toUpperCase()}${flags.length ? ` — ${flags.join("; ")}` : ""}`,

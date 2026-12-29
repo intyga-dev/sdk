@@ -178,7 +178,9 @@ export interface ExecutionState {
     sequence: number | null
     /**
      * Sampled after the evidence window closed: witnessed, never counted. A late `contradicted` is the
-     * `challenge.execution_late_contradiction` alert — route it to escalation, not investigation.
+     * `challenge.execution_late_contradiction` alert — route it to escalation, not investigation. A
+     * late `confirmed` never makes the action confirmed; an offline verifier reports it as
+     * `lateConfirmation` (DEWP §4.7.4).
      */
     late: boolean
   }>
