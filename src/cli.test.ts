@@ -334,6 +334,16 @@ test("authorize without an action description exits non-zero", () => {
   assert.match(r.stderr, /usage: intyga authorize/)
 })
 
+// The gateway refuses an empty actionType, so leaving --type out used to end in a remote 400 that
+// named a REST field the CLI user had never typed.
+for (const command of ["authorize", "await"]) {
+  test(`${command} without --type exits before any request and names the REST field`, () => {
+    const r = run([command, "x", "--target", "prod", "--token", "t", "--gateway", "http://127.0.0.1:9"])
+    assert.notEqual(r.status, 0)
+    assert.match(r.stderr, /--type is required: .*actionType/)
+  })
+}
+
 test("authorize with invalid --params JSON exits non-zero", () => {
   const r = run([
     "authorize",
@@ -681,6 +691,8 @@ test("--required-approvals rejects values that are not a whole number from 1 to 
       "https://x.example",
       "--target",
       "t",
+      "--type",
+      "deploy",
       "--required-approvals",
       bad,
     ])

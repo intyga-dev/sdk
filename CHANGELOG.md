@@ -12,6 +12,11 @@ All notable changes to `@intyga/sdk` are documented here. The format follows
   `authorize` now returns the exported type `AuthorizeResult`.
 - The `timeout` documentation now states the range (1 to 86,400 seconds), the hosted default (120) and
   the 300-second ceiling for an AI agent's request.
+- **CLI: `authorize` and `await` exit locally without `--type`**, naming the REST field `actionType`. The gateway
+  refuses an empty one, so leaving it out already failed, but with a remote `400`. The usage text now shows
+  the flag as required, and the README maps the CLI flags to the REST fields and the GitHub Action inputs.
+- The CLI help, its "no trusted approver configured" error and the README say where the console exports the
+  trust-anchor file, with a direct link.
 - Requires `@intyga/verify` 2.6.1, whose README carries the `receipt.params` warning. No change to
   verification.
 

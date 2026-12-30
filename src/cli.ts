@@ -151,6 +151,14 @@ function approverSafe(value: string, max = 300): string {
   return stripped.length > max ? `${stripped.slice(0, max)}… (truncated, ${stripped.length} chars)` : stripped
 }
 
+/** The action ID is part of the signed bytes; the gateway refuses an empty one. Name the REST field. */
+function requireActionType(): string {
+  const actionType = arg("type")
+  if (!actionType)
+    die("--type is required: the action ID the approver signs (the REST field actionType), e.g. deploy_prod")
+  return actionType
+}
+
 function parseTimeout(val: string | undefined): { timeoutSec?: number; timeoutMs: number } {
   if (!val) return { timeoutMs: 120_000 }
   const num = Number(val)
@@ -577,6 +585,7 @@ async function pollVerifyConsume(
     die(
       "no trusted approver configured — pass --approvers-file <trust-anchor.json> (or set " +
         "INTYGA_APPROVERS_FILE), or --approver-key <base64> (repeatable) / INTYGA_APPROVER_KEYS. " +
+        "An administrator exports the file in the console (https://app.intyga.com/approvals?open=trust-anchor). " +
         "Verification must use identities and keys YOU resolved; a receipt cannot vouch for its " +
         "own signer, so there is no safe default.",
     )
@@ -961,7 +970,7 @@ async function main() {
       const actionDescription = rest.find((a) => !a.startsWith("--"))
       if (!actionDescription)
         die(
-          'usage: intyga authorize "<action>" --gateway <url> --target <target> [--tenant <tenantId>] [--type <actionType>] [--params <json>] [--token <t> | --client-id <> --client-secret <>] [--timeout <s>] [--web <appUrl>] [--no-wait] [--no-open] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--require-enrolled-device] [--request-id] [--evidence <file>]',
+          'usage: intyga authorize "<action>" --gateway <url> --target <target> --type <actionType> [--tenant <tenantId>] [--params <json>] [--token <t> | --client-id <> --client-secret <>] [--timeout <s>] [--web <appUrl>] [--no-wait] [--no-open] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--require-enrolled-device] [--request-id] [--evidence <file>]',
         )
       const { timeoutSec, timeoutMs } = parseTimeout(arg("timeout"))
       const baseParams = parseParamsArg()
@@ -969,6 +978,7 @@ async function main() {
       const target = arg("target") ?? ""
       if (!target) die("--target is required (DIV Target Isolation): identify the executing RP / environment")
       requireGateway()
+      const actionType = requireActionType()
 
       const client = new IntygaClient({
         gatewayUrl,
@@ -977,8 +987,6 @@ async function main() {
         clientSecret: arg("client-secret") ?? process.env.INTYGA_CLIENT_SECRET,
         allowStoredCredentials: true,
       })
-
-      const actionType = arg("type") ?? ""
 
       const { nonce } = await client.authorize(actionDescription, {
         target,
@@ -1054,7 +1062,7 @@ async function main() {
       const nonce = rest.find((a) => !a.startsWith("--"))
       if (!nonce)
         die(
-          "usage: intyga await <nonce> --gateway <url> --target <target> [--tenant <tenantId>] [--type <t>] [--params <json>] [--timeout <s>] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--require-enrolled-device] [--evidence <file>]",
+          "usage: intyga await <nonce> --gateway <url> --target <target> --type <actionType> [--tenant <tenantId>] [--params <json>] [--timeout <s>] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--require-enrolled-device] [--evidence <file>]",
         )
       const { timeoutMs } = parseTimeout(arg("timeout"))
       const target = arg("target") ?? ""
@@ -1071,7 +1079,7 @@ async function main() {
         client,
         nonce,
         target,
-        arg("type") ?? "",
+        requireActionType(),
         parseParamsArg(),
         timeoutMs,
         process.argv.indexOf("--consume") >= 0,
@@ -1563,14 +1571,20 @@ async function main() {
           "  intyga keygen --offline [--pq] --out <prefix> [--did <your-did>]",
           "  intyga policy-encrypt <manifest.json> --pubkey <public.key> [--pq-pubkey <pq-public.key>] [--out <blob.json>]",
           "  intyga login --did <did> [--gateway <url>]",
-          '  intyga authorize "<action>" --gateway <url> --target <target> [--tenant <tenantId>] (--token <t> | --client-id <> --client-secret <>) [--type <actionType>] [--params <json>] [--timeout <s>] [--web <appUrl>] [--no-wait] [--no-open] [--consume] [--allow-auto-approved]',
-          "  intyga await <nonce> --gateway <url> --target <target> [--tenant <tenantId>] [--type <t>] [--params <json>] [--timeout <s>] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--require-enrolled-device] [--evidence <file>]",
+          '  intyga authorize "<action>" --gateway <url> --target <target> --type <actionType> [--tenant <tenantId>] (--token <t> | --client-id <> --client-secret <>) [--params <json>] [--timeout <s>] [--web <appUrl>] [--no-wait] [--no-open] [--consume] [--allow-auto-approved]',
+          "  intyga await <nonce> --gateway <url> --target <target> --type <actionType> [--tenant <tenantId>] [--params <json>] [--timeout <s>] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--require-enrolled-device] [--evidence <file>]",
+          "",
+          '  The flags are the REST fields of POST /authorize: --type is actionType, "<action>" is',
+          "  actionDescription; --target, --params and --timeout keep their names.",
           "",
           "  `authorize` and `await` verify the approval receipt offline and REQUIRE a trust anchor",
           "  you resolved yourself — the receipt's own key is never used, or it would vouch for its",
           "  own signer. Configure exactly ONE of:",
           "    --approvers-file <path>   or INTYGA_APPROVERS_FILE — trust-anchor file exported from",
           "                              the console (PREFERRED): DID mode, quorum counts people,",
+          "                              Governance → Approval Rules →",
+          "                              Export trust anchor for independent verification → Download, or",
+          "                              https://app.intyga.com/approvals?open=trust-anchor",
           "                              self-certifying did:intyga:key: entries need no key material,",
           "                              and the file can carry the WebAuthn expectations below",
           "    --approver-key <base64>   repeatable; base64 SPKI (raw P-256) or base64 COSE (passkey)",

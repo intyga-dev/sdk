@@ -8,6 +8,12 @@ This TypeScript package is the reference client. The same primitive is also avai
 
 ## Require a human approval before a high-risk action
 
+Verification needs approver keys, a WebAuthn origin and an RP ID. All of them can come from one file, the
+**trust anchor**. An administrator exports it in the INTYGA console: open **Governance → Approval Rules**, expand
+**Export trust anchor for independent verification** and select **Download**
+([direct link](https://app.intyga.com/approvals?open=trust-anchor)). Review it and ship it with your
+deployment; never take these values from a receipt.
+
 ```ts
 import { IntygaClient } from "@intyga/sdk";
 
@@ -110,8 +116,8 @@ refused with a stated reason, never accepted.
 intyga keygen [--out <prefix>]
 intyga policy-encrypt <manifest.json> --pubkey <public.key> [--out <blob.json>]
 intyga login --did <did> [--gateway <url>]
-intyga authorize "<action>" --gateway <url> --target <target> [--tenant <tenantId>] (--token <t> | --client-id <> --client-secret <>) [--type <actionType>] [--params <json>] [--timeout <s>] [--web <appUrl>] [--no-wait] [--no-open] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--request-id] [--evidence <file>]
-intyga await <nonce> --gateway <url> --target <target> [--tenant <tenantId>] [--type <t>] [--params <json>] [--timeout <s>] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--evidence <file>]
+intyga authorize "<action>" --gateway <url> --target <target> --type <actionType> [--tenant <tenantId>] (--token <t> | --client-id <> --client-secret <>) [--params <json>] [--timeout <s>] [--web <appUrl>] [--no-wait] [--no-open] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--request-id] [--evidence <file>]
+intyga await <nonce> --gateway <url> --target <target> --type <actionType> [--tenant <tenantId>] [--params <json>] [--timeout <s>] [--consume] [--allow-auto-approved] [--required-approvals <n>] [--evidence <file>]
 intyga notify --url <approvalUrl> --context "<text>" [--slack <webhook>] [--teams <webhook>] [--code <code>]
 intyga sign <DIV1:...> --key <private.pem|private.der> --did <your-did> [--yes]
 intyga trust-bundle export --tenant <uuid> [--dir <dir>] [--gateway <url>]   # INTYGA_INTERNAL_TOKEN | --token-file | --token-stdin
@@ -119,6 +125,17 @@ intyga trust-bundle show [--dir <dir>]
 intyga verify <documentHash> --gateway <url>
 intyga audit-verify <bundle.json> [--root <hex> | --roots <roots.jsonl>] [--trusted-issuer <a,b>] [--anchor-keys <keys.json>] [--require-anchors <n>] [--rekor-key <pem>] [--rekor-issuer <issuer>] [--tsa-trust <tsa-trust.json>] [--evidence-sources <sources.json>] [--require-execution-confirmed] [--execution-at <iso>] [--evidence-skew <seconds>] [--max-evidence-window <seconds>] [--json]
 ```
+
+The flags are the fields of `POST /authorize` under shorter names. The SDK options and the GitHub Action
+use the longer ones:
+
+| CLI | REST field and SDK option | GitHub Action input |
+| :--- | :--- | :--- |
+| `"<action>"`, the first argument | `actionDescription` | `action-description` |
+| `--type` (required) | `actionType` | `action-type` |
+| `--target` (required) | `target` | `target` |
+| `--params` | `params` | `params` |
+| `--timeout` | `timeout` | `timeout` |
 
 `--required-approvals <n>` (or `INTYGA_REQUIRED_APPROVALS`) is the minimum number of independent human
 approvals **your** policy demands. The verifier refuses a receipt whose own signed requirement is weaker,
@@ -150,8 +167,9 @@ the global Rekor log key to the one issuer it represents and prevents one valid 
 relabelled as several independent witnesses. A legacy unscoped Rekor key is accepted only when the
 policy names exactly one trusted issuer.
 
-`--target` is not optional on `authorize`/`await`: it names the relying party the approval is bound
-to (DIV Target Isolation), and the CLI exits non-zero without it.
+`--target` and `--type` are not optional on `authorize`/`await`: the first names the relying party the
+approval is bound to (DIV Target Isolation), the second the action ID the approver signs. The CLI exits
+non-zero without either.
 
 Tenant-bound DIV v2 receipts require a caller-trusted tenant expectation. Pass `--tenant`, set
 `INTYGA_TENANT_ID`, or use an `intyga-trust-anchor` file whose optional `tenantId` names the workspace.
