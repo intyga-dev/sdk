@@ -283,6 +283,48 @@ test("authorize exposes issuer-completed v1 context for the RP to retain", async
   assert.deepEqual(opened.agentContext, agentContext)
 })
 
+test("the signed expiresAt is exposed verbatim by authorize, status and requireApproval", async () => {
+  const SIGNED = "2026-12-30T10:02:00.000Z"
+  const run = async (created: object, polled: object, timeoutMs = 5_000) => {
+    const f = stubFetch((call) => ({
+      body: call.method === "POST" ? { nonce: "n1", status: "PENDING", ...created } : polled,
+    }))
+    try {
+      const c = new IntygaClient({ gatewayUrl: GW, token: "t" })
+      return {
+        opened: await c.authorize("Wire", { target: "test-rp" }),
+        polled: await c.status("n1"),
+        waited: await c.requireApproval("Wire", { target: "test-rp", intervalMs: 1, timeoutMs }),
+      }
+    } finally {
+      f.restore()
+    }
+  }
+
+  const both = await run({ expiresAt: SIGNED }, { status: "APPROVED", expiresAt: SIGNED })
+  assert.equal(both.opened.expiresAt, SIGNED)
+  assert.equal(both.polled.expiresAt, SIGNED)
+  assert.equal(both.waited.status, "APPROVED")
+  assert.equal(both.waited.expiresAt, SIGNED)
+
+  // A wait that runs out locally still says when the approval itself ends.
+  const local = await run({ expiresAt: SIGNED }, { status: "PENDING" }, 5)
+  assert.equal(local.waited.status, "EXPIRED")
+  assert.equal(local.waited.expiresAt, SIGNED)
+
+  // The value from creation wins; a poll supplies it only when creation did not.
+  const other = "2030-01-01T00:00:00.000Z"
+  const conflict = await run({ expiresAt: SIGNED }, { status: "APPROVED", expiresAt: other })
+  assert.equal(conflict.waited.expiresAt, SIGNED)
+  const pollOnly = await run({}, { status: "APPROVED", expiresAt: SIGNED })
+  assert.equal(pollOnly.waited.expiresAt, SIGNED)
+
+  // A gateway that predates the field.
+  const older = await run({}, { status: "APPROVED" })
+  assert.equal(older.opened.expiresAt, undefined)
+  assert.equal("expiresAt" in older.waited, false)
+})
+
 test("authorize throws on a non-2xx rather than returning a falsy nonce", async (t) => {
   const f = stubFetch(() => ({ status: 403, text: "forbidden" }))
   t.after(f.restore)

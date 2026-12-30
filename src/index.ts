@@ -199,6 +199,12 @@ export interface ApprovalResult {
   execution?: ExecutionState
   /** Issuer-completed v1 context retained from challenge creation, never copied from the receipt. */
   agentContext?: AgentIntentContext
+  /**
+   * The signed `expiresAt` (RFC 3339, UTC), exactly as the approver signs it. It bounds signing,
+   * `consume` and offline verification alike, so act before it. Absent from a gateway that predates
+   * the field, for a nonce the gateway does not know as yours, and on an `OFFLINE_APPROVED` result.
+   */
+  expiresAt?: string
   signatureHash?: string
   receipt?: ApprovalReceipt
   /**
@@ -207,6 +213,16 @@ export interface ApprovalResult {
    * `verifyApprovalReceipt`, and no way to record the nonce as redeemed for their own single-use check.
    */
   nonce?: string
+}
+
+/** What `authorize` returns: the challenge to poll. */
+export interface AuthorizeResult {
+  nonce: string
+  status: ApprovalStatus
+  /** The signed `expiresAt`; see {@link ApprovalResult.expiresAt}. */
+  expiresAt?: string
+  /** Issuer-completed v1 context for an AI_AGENT request; keep it for offline verification. */
+  agentContext?: AgentIntentContext
 }
 
 /** Options for a structured, WYSIWYS-bound approval request. */
@@ -221,7 +237,11 @@ export interface AuthorizeOptions {
   actionType?: string
   /** The exact structured variables that will execute — displayed to the approver AND signed. */
   params?: Record<string, unknown>
-  /** Custom Time-To-Live (TTL) for the approval challenge in seconds. */
+  /**
+   * Lifetime of the approval in seconds, 1 to 86,400. Omitted means the gateway's default (120 on the
+   * hosted service). It covers signing, `consume` and offline verification together, not only the wait
+   * for a signature. An AI_AGENT request is held to 300.
+   */
   timeout?: number
   /** RP-asserted continuity claim for AI_AGENT keys. The PEP must recompute configDigest before
    * execution and compare the signed session state against its own durable budget. */
@@ -546,10 +566,7 @@ export class IntygaClient {
    * The gateway has its own `?? "global"` fallback; the sibling ports exist precisely so nobody
    * relies on it, and this one was sending the value explicitly instead.
    */
-  async authorize(
-    actionDescription: string,
-    opts: AuthorizeOptions,
-  ): Promise<{ nonce: string; status: ApprovalStatus; agentContext?: AgentIntentContext }> {
+  async authorize(actionDescription: string, opts: AuthorizeOptions): Promise<AuthorizeResult> {
     const target = opts?.target?.trim()
     if (!target) {
       throw new Error(
@@ -570,7 +587,7 @@ export class IntygaClient {
       }),
     })
     if (!res.ok) throw this.refusal("authorize", res, source, await res.text())
-    return (await res.json()) as { nonce: string; status: ApprovalStatus; agentContext?: AgentIntentContext }
+    return (await res.json()) as AuthorizeResult
   }
 
   /**
@@ -792,8 +809,9 @@ export class IntygaClient {
 
     let nonce: string
     let agentContext: AgentIntentContext | undefined
+    let expiresAt: string | undefined
     try {
-      ;({ nonce, agentContext } = await this.authorize(actionDescription, {
+      ;({ nonce, agentContext, expiresAt } = await this.authorize(actionDescription, {
         target: opts.target,
         actionType: opts.actionType,
         params: opts.params,
@@ -805,11 +823,9 @@ export class IntygaClient {
       // unless the gateway in fact answered, which tryOffline rethrows rather than routing offline.
       return tryOffline(`could not reach Intyga to request approval: ${(err as Error).message}`, err)
     }
-    const expired = (): ApprovalResult => ({
-      status: "EXPIRED",
-      nonce,
-      ...(agentContext ? { agentContext } : {}),
-    })
+    // What the challenge was created with, over anything a later poll says.
+    const created = { ...(agentContext ? { agentContext } : {}), ...(expiresAt ? { expiresAt } : {}) }
+    const expired = (): ApprovalResult => ({ status: "EXPIRED", nonce, ...created })
     let consecutiveErrors = 0
     // The first error in the current streak that was NOT "could not ask". If the streak ends in a
     // fallback, that error is thrown instead: a gateway that answered 404 once and then went quiet was
@@ -824,7 +840,7 @@ export class IntygaClient {
         if (performance.now() >= deadline) return expired()
         consecutiveErrors = 0
         streakRefusal = undefined
-        if (r.status !== "PENDING") return { ...r, nonce, ...(agentContext ? { agentContext } : {}) }
+        if (r.status !== "PENDING") return { ...r, nonce, ...created }
       } catch (err: unknown) {
         const couldNotAsk =
           err instanceof GatewayUnreachable || (err instanceof GatewayRefused && err.status >= 500)

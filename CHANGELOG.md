@@ -3,6 +3,18 @@
 All notable changes to `@intyga/sdk` are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [SemVer](https://semver.org/).
 
+## [2.6.0]
+
+- **The approval's signed expiry is exposed.** `authorize` and `status` return `expiresAt`, the exact value
+  the approver signs, and `requireApproval` keeps it on every result that came from a challenge, a locally
+  expired wait included. It limits signing, redemption and offline verification alike. Absent against a
+  gateway that does not send it.
+  `authorize` now returns the exported type `AuthorizeResult`.
+- The `timeout` documentation now states the range (1 to 86,400 seconds), the hosted default (120) and
+  the 300-second ceiling for an AI agent's request.
+- Requires `@intyga/verify` 2.6.1, whose README carries the `receipt.params` warning. No change to
+  verification.
+
 ## [2.5.0]
 
 - `intyga audit-verify` names a **late confirmation** (DEWP 1.3.0 §4.7.4) beside the nonce it

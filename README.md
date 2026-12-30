@@ -38,6 +38,10 @@ A refused `consume` never throws. `reason` is a closed code (`AUTHORIZATION_REFU
 with was revoked, after signing) need a new challenge. Anything the gateway did not name reads as
 `undefined`.
 
+`authorize` and `status` both return `expiresAt`, the exact value the approver signs. It limits signing,
+`consume` and offline verification alike. Pass `timeout` (seconds, 1 to 86,400; 120 on the hosted service when
+omitted) if you act later than that; an AI agent's request is held to 300.
+
 If your own pre-execution check says no after the person signed, stand the approval down by its
 nonce instead of leaving it redeemable until it expires:
 
